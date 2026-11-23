@@ -677,3 +677,33 @@ Backend for `mynt-seller-admin-panel`. Every route is scoped to the signed-in se
 | POST | `/api/seller/order/ready/` | `order_id` | preparing/confirmed → `out_for_delivery` |
 
 Invalid transitions return `409`; another shop's product/order returns `404`.
+
+---
+
+## 🚴 Delivery Partner Panel (MYNT) — `/api/partner/*` & `/api/delivery/*`
+
+Backend for `mynt-delivery-partner`. Scoped to the authenticated delivery partner (`user_type = 'delivery_person'`). Both `/api/partner/*` and `/api/delivery/*` route to the same endpoints.
+
+**Auth (both accepted):**
+1. `X-API-Key: <key>` (Header) or `?zv_key=<key>` (Query param).
+2. `Authorization: Bearer <Google ID token>` (verified against Google's public keys) OR `X-Partner-Id: <uuid>` / `X-Partner-Email: <email>` for server/admin or test calls with API key.
+
+First-time Google sign-ins are automatically registered as delivery partners with standard defaults (zone: Papanasam – Ayyampettai, vehicle: Two-Wheeler).
+
+| Method | Path | Form / Query fields | Purpose |
+| :--- | :--- | :--- | :--- |
+| **GET** | `/api/partner/me` | – | Profile, duty status (`is_online`), active orders count, today & total earnings summary |
+| **POST** | `/api/partner/profile/update/` | `name, phone, vehicle, base_place, avatar_url` (any) | Update delivery partner details |
+| **POST** | `/api/partner/duty/toggle/` | `status` (optional true/false) | Toggle On-Duty / Off-Duty state |
+| **GET** | `/api/partner/orders` | `?scope=active` (default) \| `completed` \| `all`, `?status=`, `?date=` | Partner's orders with items, customer drop, shop pickup, and UI camelCase mappings |
+| **GET** | `/api/partner/order/<id>` | – | Single assigned order details (by UUID or order number like `MYNT-2048`) |
+| **GET** | `/api/partner/orders/available` | – | Active orders waiting for partner assignment in the corridor |
+| **POST** | `/api/partner/order/claim/` | `order_id` | Self-claim / assign an unassigned order to this partner |
+| **POST** | `/api/partner/order/pickup/` | `order_id` | Mark picked up from shop → sets status `out_for_delivery` |
+| **POST** | `/api/partner/order/out-for-delivery/` | `order_id` | Confirm order is en route to customer |
+| **POST** | `/api/partner/order/deliver/` | `order_id` | Mark delivered → stamps `delivered_at`, sets `payment_status = 'PAID'` |
+| **POST** | `/api/partner/order/update-status/` | `order_id, next_status` | Universal transition (`picked_up`, `out_for_delivery`, `delivered`) |
+| **POST** | `/api/partner/order/report-issue/` | `order_id, reason, note` | Report delivery hindrance (unreachable phone, address issue, etc.) |
+| **GET** | `/api/partner/earnings` | – | Payout ledger, today/week/all-time counts & earnings, per-delivery rate |
+| **GET** | `/api/partner/history` | `?range=today` \| `week` \| `all` | Completed delivery ledger filtered by timeframe |
+

@@ -12,6 +12,7 @@ import product as products
 import order as orders
 import settings as platform
 import seller
+import partner
 from db import DatabaseNotConfigured
 from order import VALID_STATUSES
 from auth import (bool_validator, date_validator, email_validator, hash_password,
@@ -1198,6 +1199,12 @@ def _remove_place():
 
 seller.register(zevio, response=response, require_api_key=require_api_key,
                 google_client_id=lambda: GOOGLE_CLIENT_ID)
+
+
+# ─── DELIVERY PARTNER PANEL (Mynt) ───────────────────────────────────────────
+
+partner.register(zevio, response=response, require_api_key=require_api_key,
+                 google_client_id=lambda: GOOGLE_CLIENT_ID)
 
 
 # ─── ERROR HANDLERS ───────────────────────────────────────────────────────────

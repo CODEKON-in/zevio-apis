@@ -19,6 +19,20 @@ def get_shop(shop_id: str) -> dict:
         return result.data[0]
     return None
 
+def get_shops_by_ids(shop_ids: list) -> dict:
+    """Returns a dictionary mapping shop_id -> shop dict for fast batch lookups."""
+    if not shop_ids:
+        return {}
+    try:
+        # Deduplicate ids
+        clean_ids = list({s for s in shop_ids if s})
+        if not clean_ids:
+            return {}
+        result = shop_table.select('id,shop_name,contact_phone,contact_email,address,city,logo_url').in_('id', clean_ids).execute()
+        return {s['id']: s for s in (result.data or [])}
+    except Exception:
+        return {}
+
 def get_shop_by_slug(slug: str) -> dict:
     result = shop_table.select('*').eq('slug', slug).execute()
     if result.data:

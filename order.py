@@ -155,6 +155,27 @@ def assign_partner(order_id: str, partner_id: str) -> bool:
     except Exception:
         return False
 
+def get_unassigned_orders(limit: int = 50) -> list:
+    """Active orders waiting for delivery partner assignment."""
+    try:
+        query = (order_table.select('*')
+                 .is_('delivery_partner_id', 'null')
+                 .in_('status', ['confirmed', 'preparing', 'out_for_delivery'])
+                 .order('created_at', desc=True)
+                 .limit(limit))
+        return query.execute().data or []
+    except Exception:
+        return []
+
+def report_order_issue(order_id: str, reason: str, note: str = None) -> bool:
+    """Stores delivery partner issue report on the order."""
+    try:
+        val = f"{reason} - {note}" if note else reason
+        order_table.update({'reject_reason': val}).eq('id', order_id).execute()
+        return True
+    except Exception:
+        return False
+
 def mark_order_paid(order_id: str) -> bool:
     try:
         order_table.update({'payment_status': 'PAID'}).eq('id', order_id).execute()
