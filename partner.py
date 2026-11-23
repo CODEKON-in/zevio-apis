@@ -33,11 +33,15 @@ _deps = {}
 
 DEFAULT_PAYOUT_PER_ORDER = 35.0
 
+DEFAULT_GOOGLE_CLIENT_ID = '238941476634-p3kk1h8bgaosgkku7rm3omun16o83qt5.apps.googleusercontent.com'
+
 def _response(status, data=None, code=200):
     return _deps['response'](status, data, code)
 
 def _google_client_id():
-    return _deps['google_client_id']() or getenv('GOOGLE_CLIENT_ID') or getenv('VITE_GOOGLE_CLIENT_ID')
+    getter = _deps.get('google_client_id')
+    val = getter() if callable(getter) else None
+    return val or getenv('GOOGLE_CLIENT_ID') or getenv('VITE_GOOGLE_CLIENT_ID') or DEFAULT_GOOGLE_CLIENT_ID
 
 def _now():
     return datetime.now(timezone.utc).isoformat()
@@ -330,8 +334,9 @@ def _find_partner_order(order_identifier: str):
     if not row:
         return None, _response('order not found', code=404)
 
-    if row.get('delivery_partner_id') != g.partner['id']:
-        return None, _response('order is not assigned to this delivery partner', code=403)
+    # If assigned to a different partner, refuse access
+    if row.get('delivery_partner_id') and row.get('delivery_partner_id') != g.partner['id']:
+        return None, _response('order is assigned to another delivery partner', code=403)
 
     return row, None
 
@@ -451,7 +456,21 @@ def partner_orders():
     status_filter = request.args.get('status', '').strip().lower() or None
     date_filter = request.args.get('date', '').strip() or None
 
-    all_rows = orders.get_orders_by_partner(g.partner['id'])
+    # 1. Orders assigned to this delivery partner
+    assigned = orders.get_orders_by_partner(g.partner['id'])
+
+    # 2. For active or all scope, also include available unassigned orders in the platform
+    if scope in ('active', 'all') and not date_filter:
+        unassigned = orders.get_unassigned_orders(limit=50)
+        seen = {r['id'] for r in assigned}
+        combined = list(assigned)
+        for r in unassigned:
+            if r['id'] not in seen:
+                seen.add(r['id'])
+                combined.append(r)
+        all_rows = combined
+    else:
+        all_rows = assigned
 
     filtered = []
     for r in all_rows:
@@ -530,6 +549,9 @@ def partner_pickup_order():
     if row.get('status') == 'delivered':
         return _response('order is already delivered', code=409)
 
+    if not row.get('delivery_partner_id'):
+        orders.assign_partner(row['id'], g.partner['id'])
+
     if orders.update_order_status(row['id'], 'out_for_delivery'):
         updated = orders.get_order(row['id'])
         return _response('ok', _enrich_orders([updated])[0])
@@ -544,6 +566,9 @@ def partner_out_for_delivery():
     row, error = _find_partner_order(order_id)
     if error:
         return error
+
+    if not row.get('delivery_partner_id'):
+        orders.assign_partner(row['id'], g.partner['id'])
 
     if orders.update_order_status(row['id'], 'out_for_delivery'):
         updated = orders.get_order(row['id'])
@@ -562,6 +587,9 @@ def partner_deliver_order():
 
     if row.get('status') == 'delivered':
         return _response('order is already delivered', code=200)
+
+    if not row.get('delivery_partner_id'):
+        orders.assign_partner(row['id'], g.partner['id'])
 
     if orders.update_order_status(row['id'], 'delivered'):
         updated = orders.get_order(row['id'])
@@ -582,6 +610,9 @@ def partner_update_status():
     row, error = _find_partner_order(order_id)
     if error:
         return error
+
+    if not row.get('delivery_partner_id'):
+        orders.assign_partner(row['id'], g.partner['id'])
 
     target_db_status = next_status
     if next_status in ('picked_up', 'out_for_delivery'):

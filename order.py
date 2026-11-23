@@ -157,13 +157,26 @@ def assign_partner(order_id: str, partner_id: str) -> bool:
 
 def get_unassigned_orders(limit: int = 50) -> list:
     """Active orders waiting for delivery partner assignment."""
+    active_statuses = ['pending', 'confirmed', 'preparing', 'out_for_delivery']
     try:
         query = (order_table.select('*')
                  .is_('delivery_partner_id', 'null')
-                 .in_('status', ['confirmed', 'preparing', 'out_for_delivery'])
+                 .in_('status', active_statuses)
                  .order('created_at', desc=True)
                  .limit(limit))
-        return query.execute().data or []
+        res = query.execute().data
+        if res is not None:
+            return res
+    except Exception:
+        pass
+    # Resilient fallback if PostgREST .is_ syntax differs across Supabase versions
+    try:
+        query = (order_table.select('*')
+                 .in_('status', active_statuses)
+                 .order('created_at', desc=True)
+                 .limit(limit))
+        rows = query.execute().data or []
+        return [r for r in rows if not r.get('delivery_partner_id')]
     except Exception:
         return []
 
