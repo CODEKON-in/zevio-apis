@@ -144,6 +144,67 @@ def update_order_status(order_id: str, status: str, reject_reason: str = None) -
     except Exception:
         return False
 
+class OrderUpdateFailed(Exception):
+    """The database rejected an order update (as opposed to 'no row matched')."""
+
+
+def normalize_status(status) -> str:
+    """Stored status as the lifecycle sees it: trimmed, lower-case, and a missing
+    status counts as a brand-new ('pending') order."""
+    if not isinstance(status, str) or not status.strip():
+        return 'pending'
+    return status.strip().lower()
+
+
+def transition_order_status(order_id: str, expected_status, new_status: str,
+                            reject_reason: str = None):
+    """Atomic compare-and-set: moves the order to `new_status` ONLY if its stored
+    status is still exactly `expected_status` (the value the caller just read).
+
+    The check and the write are ONE database statement, so two simultaneous
+    requests (a double tap, or the shop and a rider acting together) cannot both
+    succeed. Returns the updated row, or None when the order changed meanwhile.
+    Raises OrderUpdateFailed when the database itself fails.
+    """
+    data = {'status': new_status}
+    stamp = STATUS_TIMESTAMP.get(new_status)
+    if new_status == 'cancelled' and reject_reason:
+        data['reject_reason'] = reject_reason
+    if new_status == 'delivered':
+        data['payment_status'] = 'PAID'
+
+    attempts = [dict(data, **({stamp: _now()} if stamp else {}))]
+    if stamp:
+        # A database without the timeline columns must still accept the order.
+        attempts.append(data)
+
+    last_error = None
+    for payload in attempts:
+        try:
+            query = order_table.update(payload).eq('id', order_id)
+            if expected_status is None:
+                query = query.is_('status', 'null')
+            else:
+                query = query.eq('status', expected_status)
+            result = query.execute()
+            return result.data[0] if result.data else None
+        except Exception as e:  # noqa: BLE001 - retried once, then reported
+            last_error = e
+    raise OrderUpdateFailed(str(last_error))
+
+
+def claim_order(order_id: str, partner_id: str):
+    """Atomically gives an UNASSIGNED order to `partner_id`. Returns the updated
+    row, or None if somebody else got it first. Raises OrderUpdateFailed on a
+    database error."""
+    try:
+        result = (order_table.update({'delivery_partner_id': partner_id})
+                  .eq('id', order_id).is_('delivery_partner_id', 'null').execute())
+        return result.data[0] if result.data else None
+    except Exception as e:  # noqa: BLE001
+        raise OrderUpdateFailed(str(e))
+
+
 def cancel_order(order_id: str, reject_reason: str = None) -> bool:
     return update_order_status(order_id, 'cancelled', reject_reason)
 

@@ -148,10 +148,10 @@ def _resolve_partner(email: str = None, google_sub: str = None, partner_id: str 
     if profile.get('is_active') is False:
         return None, _response('delivery partner account is deactivated', code=403)
 
-    # Ensure user_type is delivery_person
+    # Never re-label somebody else's account: turning a shop owner into a
+    # delivery partner here silently locked them out of the seller panel.
     if profile.get('user_type') != 'delivery_person':
-        profiles.update_user(profile['id'], 'user_type', 'delivery_person')
-        profile['user_type'] = 'delivery_person'
+        return None, _response('this account is not a delivery partner', code=403)
 
     return profile, None
 
@@ -169,8 +169,15 @@ def require_partner(f):
             if auth_header.lower().startswith('bearer '):
                 token = auth_header[7:].strip()
                 claims, error = _verify_token(token)
-                if error and not (partner_id or partner_email):
+                # A bearer token that does not verify is never overridden by the
+                # X-Partner-* headers, or a forged token could pick its identity.
+                if error:
                     return error
+                # A verified token IS the identity; the X-Partner-* headers are
+                # only for trusted server calls that carry no token. Honouring
+                # them next to a token would let one partner act as another.
+                partner_id = ''
+                partner_email = ''
 
             email = claims.get('email') if claims else partner_email
             google_sub = claims.get('sub') if claims else None
@@ -324,12 +331,14 @@ def _enrich_orders(order_rows: list) -> list:
             for o in order_rows]
 
 def _find_partner_order(order_identifier: str):
-    """Finds an order by UUID or order_number and verifies assignment to g.partner."""
-    row = None
-    if is_valid_uuid(order_identifier):
-        row = orders.get_order(order_identifier)
+    """Finds an order by UUID or order_number and verifies it is not another partner's."""
+    order_identifier = (order_identifier or '').strip()
+    if not order_identifier:
+        return None, _response('order_id is required', code=400)
+
+    row = orders.get_order(order_identifier) if is_valid_uuid(order_identifier) else None
     if not row:
-        row = orders.get_order_by_number(order_identifier)
+        row = orders.get_order_by_number(order_identifier) or orders.get_order_by_number(order_identifier.upper())
 
     if not row:
         return None, _response('order not found', code=404)
@@ -339,6 +348,65 @@ def _find_partner_order(order_identifier: str):
         return None, _response('order is assigned to another delivery partner', code=403)
 
     return row, None
+
+
+ACTIVE_STATUSES = ('pending', 'confirmed', 'preparing', 'out_for_delivery')
+# A rider can collect an order only after the shop accepted it (or marked it ready).
+PICKUP_FROM = ('confirmed', 'preparing', 'out_for_delivery')
+
+
+def _take_ownership(row):
+    """Makes `row` this partner's, atomically. Returns an error response or None.
+
+    Already mine: fine. Unassigned: claimed with a conditional update, so of two
+    riders racing for it exactly one wins. Someone else's: refused."""
+    me = g.partner['id']
+    owner = row.get('delivery_partner_id')
+    if owner == me:
+        return None
+    if owner:
+        return _response('order has already been assigned to another partner', code=409)
+    try:
+        claimed = orders.claim_order(row['id'], me)
+    except orders.OrderUpdateFailed:
+        return _response('claim failed', code=500)
+    if claimed is None:
+        latest = orders.get_order(row['id']) or {}
+        if latest.get('delivery_partner_id') != me:
+            return _response('order has already been assigned to another partner', code=409)
+    return None
+
+
+def _advance(row, new_status, allowed_from):
+    """Moves an order this partner may act on to `new_status`.
+
+    Same status again is a harmless repeat (no rewrite, no new timestamp);
+    anything outside `allowed_from` is a 409; the write itself is atomic."""
+    current = orders.normalize_status(row.get('status'))
+    if current == new_status:
+        error = _take_ownership(row)
+        if error:
+            return error
+        return _response('ok', _enrich_orders([orders.get_order(row['id']) or row])[0])
+    if current not in allowed_from:
+        if current == 'pending':
+            return _response('the shop has not accepted this order yet', code=409)
+        return _response(f'order is {current}; cannot move to {new_status}', code=409)
+
+    error = _take_ownership(row)
+    if error:
+        return error
+    try:
+        updated = orders.transition_order_status(row['id'], row.get('status'), new_status)
+    except orders.OrderUpdateFailed:
+        return _response('status update failed', code=500)
+    if updated is None:
+        latest = orders.get_order(row['id']) or {}
+        now_status = orders.normalize_status(latest.get('status'))
+        if now_status == new_status:
+            return _response('ok', _enrich_orders([latest])[0])
+        return _response(f'order is {now_status}; cannot move to {new_status}', code=409)
+    return _response('ok', _enrich_orders([updated])[0])
 
 
 # ─── PARTNER SESSION & PROFILE ROUTES ────────────────────────────────────────
@@ -513,119 +581,85 @@ def partner_available_orders():
 @bp.route('/order/claim/', methods=['POST'])
 @require_partner
 def partner_claim_order():
-    """Self-assigns an unassigned order to this partner."""
+    """Accepts an order: assigns an unassigned (still active) order to this partner."""
     order_id = _field('order_id')
     if not order_id:
         return _response('order_id is required', code=400)
 
-    row = None
-    if is_valid_uuid(order_id):
-        row = orders.get_order(order_id)
-    if not row:
-        row = orders.get_order_by_number(order_id)
+    row, error = _find_partner_order(order_id)
+    if error:
+        # Someone else's order: 409 here keeps the documented claim contract.
+        return _response('order has already been assigned to another partner', code=409) \
+            if error[1] == 403 else error
 
-    if not row:
-        return _response('order not found', code=404)
+    current = orders.normalize_status(row.get('status'))
+    if current not in ACTIVE_STATUSES:
+        return _response(f'order is {current}; it can no longer be accepted', code=409)
 
-    existing_partner = row.get('delivery_partner_id')
-    if existing_partner and existing_partner != g.partner['id']:
-        return _response('order has already been assigned to another partner', code=409)
-
-    if orders.assign_partner(row['id'], g.partner['id']):
-        updated = orders.get_order(row['id'])
-        return _response('ok', _enrich_orders([updated])[0])
-    return _response('claim failed', code=500)
+    error = _take_ownership(row)
+    if error:
+        return error
+    return _response('ok', _enrich_orders([orders.get_order(row['id']) or row])[0])
 
 
 @bp.route('/order/pickup/', methods=['POST'])
 @require_partner
 def partner_pickup_order():
     """Rider picks up the order from the shop -> transitions to out_for_delivery."""
-    order_id = _field('order_id')
-    row, error = _find_partner_order(order_id)
+    row, error = _find_partner_order(_field('order_id'))
     if error:
         return error
-
-    if row.get('status') == 'delivered':
+    if orders.normalize_status(row.get('status')) == 'delivered':
         return _response('order is already delivered', code=409)
-
-    if not row.get('delivery_partner_id'):
-        orders.assign_partner(row['id'], g.partner['id'])
-
-    if orders.update_order_status(row['id'], 'out_for_delivery'):
-        updated = orders.get_order(row['id'])
-        return _response('ok', _enrich_orders([updated])[0])
-    return _response('status update failed', code=500)
+    return _advance(row, 'out_for_delivery', PICKUP_FROM)
 
 
 @bp.route('/order/out-for-delivery/', methods=['POST'])
 @require_partner
 def partner_out_for_delivery():
     """Confirms order is on the way to the customer."""
-    order_id = _field('order_id')
-    row, error = _find_partner_order(order_id)
+    row, error = _find_partner_order(_field('order_id'))
     if error:
         return error
-
-    if not row.get('delivery_partner_id'):
-        orders.assign_partner(row['id'], g.partner['id'])
-
-    if orders.update_order_status(row['id'], 'out_for_delivery'):
-        updated = orders.get_order(row['id'])
-        return _response('ok', _enrich_orders([updated])[0])
-    return _response('status update failed', code=500)
+    return _advance(row, 'out_for_delivery', PICKUP_FROM)
 
 
 @bp.route('/order/deliver/', methods=['POST'])
 @require_partner
 def partner_deliver_order():
     """Rider completes the drop -> transitions to delivered and marks payment settled."""
-    order_id = _field('order_id')
-    row, error = _find_partner_order(order_id)
+    row, error = _find_partner_order(_field('order_id'))
     if error:
         return error
-
-    if row.get('status') == 'delivered':
-        return _response('order is already delivered', code=200)
-
-    if not row.get('delivery_partner_id'):
-        orders.assign_partner(row['id'], g.partner['id'])
-
-    if orders.update_order_status(row['id'], 'delivered'):
-        updated = orders.get_order(row['id'])
-        return _response('ok', _enrich_orders([updated])[0])
-    return _response('delivery update failed', code=500)
+    return _advance(row, 'delivered', ('out_for_delivery',))
 
 
 @bp.route('/order/update-status/', methods=['POST'])
 @require_partner
 def partner_update_status():
     """Universal status updater matching the partner UI state transitions."""
-    order_id = _field('order_id')
     next_status = (_field('next_status') or _field('status') or '').strip().lower()
-
     if not next_status:
         return _response('next_status is required', code=400)
+    if next_status not in ('assigned', 'picked_up', 'out_for_delivery', 'delivered'):
+        return _response('invalid next_status', code=400)
 
-    row, error = _find_partner_order(order_id)
+    row, error = _find_partner_order(_field('order_id'))
     if error:
         return error
 
-    if not row.get('delivery_partner_id'):
-        orders.assign_partner(row['id'], g.partner['id'])
-
-    target_db_status = next_status
-    if next_status in ('picked_up', 'out_for_delivery'):
-        target_db_status = 'out_for_delivery'
-    elif next_status == 'delivered':
-        target_db_status = 'delivered'
-    elif next_status == 'assigned':
-        target_db_status = row.get('status') or 'confirmed'
-
-    if orders.update_order_status(row['id'], target_db_status):
-        updated = orders.get_order(row['id'])
-        return _response('ok', _enrich_orders([updated])[0])
-    return _response('status update failed', code=500)
+    if next_status == 'assigned':
+        # The UI's first stage is not a database status: accepting only
+        # attaches the order to this partner.
+        if orders.normalize_status(row.get('status')) not in ACTIVE_STATUSES:
+            return _response('order is no longer active', code=409)
+        error = _take_ownership(row)
+        if error:
+            return error
+        return _response('ok', _enrich_orders([orders.get_order(row['id']) or row])[0])
+    if next_status == 'delivered':
+        return _advance(row, 'delivered', ('out_for_delivery',))
+    return _advance(row, 'out_for_delivery', PICKUP_FROM)
 
 
 @bp.route('/order/report-issue/', methods=['POST'])

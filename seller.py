@@ -397,11 +397,20 @@ def _transition(allowed_from, new_status, reject_reason=None):
     row, error = _owned_order(order_id)
     if error:
         return error
-    if row.get('status') not in allowed_from:
-        return _response(f"order is {row.get('status')}; cannot move to {new_status}", code=409)
-    if orders.update_order_status(order_id, new_status, reject_reason):
-        return _response('ok', orders.get_order(order_id))
-    return _response('update failed', code=500)
+    current = orders.normalize_status(row.get('status'))
+    if current not in allowed_from:
+        return _response(f"order is {current}; cannot move to {new_status}", code=409)
+    # Compare-and-set in the database: of two simultaneous requests only one
+    # can still find the order in the status it just read.
+    try:
+        updated = orders.transition_order_status(row['id'], row.get('status'), new_status, reject_reason)
+    except orders.OrderUpdateFailed:
+        return _response('update failed', code=500)
+    if updated is None:
+        latest = orders.get_order(row['id']) or {}
+        return _response(f"order is {orders.normalize_status(latest.get('status'))}; "
+                         f"cannot move to {new_status}", code=409)
+    return _response('ok', updated)
 
 
 @bp.route('/order/accept/', methods=['POST'])
