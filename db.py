@@ -29,15 +29,44 @@ class DatabaseNotConfigured(ValueError):
     """
 
 
-def _first(preferred, names):
-    """The first of `names` the environment actually provides, cleaned up."""
+def _first_with_name(preferred, names):
+    """Returns (env_var_name, cleaned_value) for the first present variable."""
     for name in (preferred,) + tuple(n for n in names if n != preferred):
         value = getenv(name)
         if value:
             value = value.strip().strip('\'"').strip()
             if value:
-                return value
-    return None
+                return name, value
+    return None, None
+
+
+def key_info():
+    """Safe diagnostic string describing which Supabase key env var/role is active.
+    Never returns any secret value."""
+    name, key = _first_with_name('SUPABASE_SECRET_KEY', KEY_NAMES)
+    if not key:
+        return 'none'
+    role = 'unknown'
+    if key.startswith('sb_secret_'):
+        role = 'sb_secret'
+    elif key.startswith('sb_publishable_'):
+        role = 'sb_publishable'
+    elif key.count('.') == 2:
+        try:
+            import base64, json
+            payload = key.split('.')[1]
+            payload += '=' * ((4 - len(payload) % 4) % 4)
+            claims = json.loads(base64.urlsafe_b64decode(payload).decode('utf-8'))
+            role = str(claims.get('role') or 'jwt')
+        except Exception:
+            role = 'jwt'
+    return f'{name}({role})'
+
+
+def _first(preferred, names):
+    """The first of `names` the environment actually provides, cleaned up."""
+    _, value = _first_with_name(preferred, names)
+    return value
 
 def get_conn():
     global conn

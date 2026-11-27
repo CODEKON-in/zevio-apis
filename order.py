@@ -1,4 +1,4 @@
-from db import init_order_table, init_order_item_table
+from db import init_order_table, init_order_item_table, key_info as db_key_info
 from uuid import uuid4
 from secrets import token_hex
 from datetime import datetime, timezone
@@ -142,39 +142,33 @@ def update_order_status(order_id: str, status: str, reject_reason: str = None) -
     if status == 'delivered':
         data['payment_status'] = 'PAID'
 
-    # Attempt 1: Full update with timestamps and extra fields
-    try:
-        order_table.update(data).eq('id', order_id).execute()
-        return True
-    except Exception:
-        pass
-
-    # Attempt 2: If timestamp columns (e.g. preparing_at) do not exist in DB schema,
-    # update status and essential fields
-    try:
+    payloads = [data]
+    if stamp:
         fallback = {'status': status}
         if status == 'cancelled' and reject_reason:
             fallback['reject_reason'] = reject_reason
         if status == 'delivered':
             fallback['payment_status'] = 'PAID'
-        order_table.update(fallback).eq('id', order_id).execute()
-        return True
+        payloads.append(fallback)
+    if len(data) > 1:
+        payloads.append({'status': status})
+
+    for payload in payloads:
+        try:
+            res = order_table.update(payload).eq('id', order_id).execute()
+            if res.data:
+                return True
+        except Exception:
+            pass
+
+    # Fallback: order_id provided as order_number instead of UUID
+    try:
+        res = order_table.update({'status': status}).eq('order_number', order_id).execute()
+        if res.data:
+            return True
     except Exception:
         pass
-
-    # Attempt 3: Bare minimum status update
-    try:
-        order_table.update({'status': status}).eq('id', order_id).execute()
-        return True
-    except Exception:
-        pass
-
-    # Attempt 4: If order_id was provided as order_number instead of UUID
-    try:
-        order_table.update({'status': status}).eq('order_number', order_id).execute()
-        return True
-    except Exception:
-        return False
+    return False
 
 class OrderUpdateFailed(Exception):
     """The database rejected an order update (as opposed to 'no row matched')."""
@@ -196,7 +190,7 @@ def transition_order_status(order_id: str, expected_status, new_status: str,
     The check and the write are ONE database statement, so two simultaneous
     requests (a double tap, or the shop and a rider acting together) cannot both
     succeed. Returns the updated row, or None when the order changed meanwhile.
-    Raises OrderUpdateFailed when the database itself fails.
+    Raises OrderUpdateFailed when the database itself fails or refuses the write.
     """
     data = {'status': new_status}
     stamp = STATUS_TIMESTAMP.get(new_status)
@@ -209,9 +203,11 @@ def transition_order_status(order_id: str, expected_status, new_status: str,
     if stamp:
         attempts.append(dict(data, **{stamp: _now()}))
     attempts.append(dict(data))
-    attempts.append({'status': new_status})
+    if len(data) > 1:
+        attempts.append({'status': new_status})
 
     last_error = None
+    succeeded_without_error = False
     for payload in attempts:
         try:
             query = order_table.update(payload).eq('id', order_id)
@@ -222,24 +218,25 @@ def transition_order_status(order_id: str, expected_status, new_status: str,
             result = query.execute()
             if result.data:
                 return result.data[0]
-            # In supabase-py, update() without select() returns empty data even when successful.
-            # Verify if the update took effect in the database:
+            succeeded_without_error = True
+            # Verify whether the row actually updated in the database:
             row = get_order(order_id)
             if row and normalize_status(row.get('status')) == normalize_status(new_status):
                 return row
-        except Exception as e:  # noqa: BLE001 - retried, then reported
+            break
+        except Exception as e:  # noqa: BLE001 - retried without optional columns, then reported
             last_error = e
 
-    # Fallback: if expected_status didn't match (e.g. status casing, alias, or null),
-    # use update_order_status which handles schema fallbacks and order numbers
-    try:
-        if update_order_status(order_id, new_status, reject_reason):
-            return get_order(order_id)
-    except Exception as e:
-        last_error = e
-
-    if last_error:
+    if not succeeded_without_error and last_error is not None:
         raise OrderUpdateFailed(str(last_error))
+
+    # No exception occurred, yet result.data was empty. Check current row:
+    latest = get_order(order_id)
+    if latest and latest.get('status') == expected_status:
+        raise OrderUpdateFailed(
+            f"database updated 0 rows (status stayed {latest.get('status')}; "
+            f"check Supabase RLS/permissions; key={db_key_info()})"
+        )
     return None
 
 

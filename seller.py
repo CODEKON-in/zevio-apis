@@ -452,18 +452,14 @@ def _transition(allowed_from, new_status, reject_reason=None):
         return _response(f"order is {current}; cannot move to {new_status}", code=409)
     # Compare-and-set in the database: of two simultaneous requests only one
     # can still find the order in the status it just read.
-    updated = None
     try:
         updated = orders.transition_order_status(row['id'], row.get('status'), new_status, reject_reason)
-    except Exception:
-        pass
+    except orders.OrderUpdateFailed as exc:
+        return _response(f"update failed: {exc}", code=500)
+    except Exception as exc:
+        return _response(f"update failed: {exc}", code=500)
 
-    if not updated:
-        # Fallback to direct update if compare-and-set didn't return an order
-        if orders.update_order_status(row['id'], new_status, reject_reason):
-            updated = orders.get_order(row['id'])
-
-    if not updated:
+    if not updated or orders.normalize_status(updated.get('status')) != new_status:
         latest = orders.get_order(row['id']) or {}
         latest_status = orders.normalize_status(latest.get('status'))
         if latest_status == new_status:
