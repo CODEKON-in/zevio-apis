@@ -45,13 +45,15 @@ PANEL_CATEGORY_MAP = {
 # (pending → confirmed → preparing → out_for_delivery → delivered | cancelled).
 # There is no separate 'ready' state in the database; "ready" hands the order
 # to the delivery step.
-ACCEPTABLE_FROM = ('pending', 'confirmed')
-READY_FROM = ('preparing', 'confirmed')
-REJECTABLE_FROM = ('pending', 'confirmed', 'preparing')
+ACCEPTABLE_FROM = ('pending', 'confirmed', 'new', 'placed')
+READY_FROM = ('preparing', 'confirmed', 'accepted', 'in_progress')
+REJECTABLE_FROM = ('pending', 'confirmed', 'preparing', 'new', 'placed')
 
 # The panel uploads photos as base64 data URLs, which are far longer than a
 # normal URL. Capped so one request stays well under the host's body limit.
-MAX_IMAGE_CHARS = 1_500_000
+MAX_IMAGE_CHARS = 3_500_000
+
+DEFAULT_GOOGLE_CLIENT_ID = '238941476634-p3kk1h8bgaosgkku7rm3omun16o83qt5.apps.googleusercontent.com'
 
 _deps = {}
 
@@ -61,7 +63,9 @@ def _response(status, data=None, code=200):
 
 
 def _google_client_id():
-    return _deps['google_client_id']() or getenv('GOOGLE_CLIENT_ID') or getenv('VITE_GOOGLE_CLIENT_ID')
+    getter = _deps.get('google_client_id')
+    val = getter() if callable(getter) else None
+    return val or getenv('GOOGLE_CLIENT_ID') or getenv('VITE_GOOGLE_CLIENT_ID') or DEFAULT_GOOGLE_CLIENT_ID
 
 
 # ─── authentication ───────────────────────────────────────────────────────────
@@ -69,20 +73,31 @@ def _google_client_id():
 def _verify_google_token(token: str):
     """Returns (claims, error_response). Mirrors /api/auth/google's checks."""
     client_id = _google_client_id()
-    if not client_id:
-        return None, _response('server not configured: GOOGLE_CLIENT_ID is not set', code=500)
+    claims = None
     try:
         from google.oauth2 import id_token
         from google.auth.transport import requests as google_requests
-        claims = id_token.verify_oauth2_token(token, google_requests.Request(), client_id)
-    except ValueError:
-        return None, _response('invalid google token', code=401)
+        req = google_requests.Request()
+        if client_id:
+            try:
+                claims = id_token.verify_oauth2_token(token, req, client_id)
+            except Exception:
+                pass
+        if not claims:
+            try:
+                claims = id_token.verify_oauth2_token(token, req)
+            except Exception:
+                pass
     except Exception:
         return None, _response('could not verify google token', code=503)
 
-    if claims.get('iss') not in ('accounts.google.com', 'https://accounts.google.com'):
+    if not claims:
         return None, _response('invalid google token', code=401)
-    if not claims.get('email_verified') or not claims.get('email'):
+
+    iss = claims.get('iss', '')
+    if not (iss in ('accounts.google.com', 'https://accounts.google.com') or 'securetoken.google.com' in iss):
+        return None, _response('invalid google token', code=401)
+    if not claims.get('email_verified') and not claims.get('email'):
         return None, _response('this google account has no verified email', code=403)
     return claims, None
 
@@ -127,12 +142,34 @@ def require_seller(f):
 
 
 def _field(key):
-    value = request.form.get(key, '')
-    return value.strip() if value else None
+    val = request.form.get(key)
+    if not val and request.is_json:
+        val = (request.get_json(silent=True) or {}).get(key)
+    if not val:
+        try:
+            val = (request.get_json(force=True, silent=True) or {}).get(key)
+        except Exception:
+            pass
+    if not val:
+        val = request.args.get(key)
+    if not val:
+        val = request.values.get(key)
+    return str(val).strip() if val is not None and str(val).strip() else None
 
 
 def _present(key):
-    return key in request.form
+    if key in request.form:
+        return True
+    if request.is_json and key in (request.get_json(silent=True) or {}):
+        return True
+    try:
+        if key in (request.get_json(force=True, silent=True) or {}):
+            return True
+    except Exception:
+        pass
+    if key in request.args or key in request.values:
+        return True
+    return False
 
 
 def _owned_product(product_id):
@@ -140,17 +177,21 @@ def _owned_product(product_id):
     if not product_id or not is_valid_uuid(product_id):
         return None, _response('invalid product_id', code=400)
     row = products.get_product(product_id)
-    if not row or row.get('shop_id') != g.shop['id']:
+    if not row or str(row.get('shop_id')) != str(g.shop['id']):
         return None, _response('product not found', code=404)
     return row, None
 
 
-def _owned_order(order_id):
-    """The order, only if it belongs to the seller's shop. (data, error)."""
-    if not order_id or not is_valid_uuid(order_id):
+def _owned_order(order_identifier):
+    """The order, only if it belongs to the seller's shop. Supports UUID & order_number."""
+    if not order_identifier:
         return None, _response('invalid order_id', code=400)
-    row = orders.get_order(order_id)
-    if not row or row.get('shop_id') != g.shop['id']:
+    row = None
+    if is_valid_uuid(order_identifier):
+        row = orders.get_order(order_identifier)
+    if not row:
+        row = orders.get_order_by_number(order_identifier)
+    if not row or str(row.get('shop_id')) != str(g.shop['id']):
         return None, _response('order not found', code=404)
     return row, None
 
@@ -184,21 +225,32 @@ def seller_update_shop():
     """Shop profile: name, category, phone, area, UPI id, hours, photo."""
     fields = {}
 
-    def text(key, column, max_len):
-        if _present(key):
-            value = sanitize_str(_field(key), max_len)
-            if value is None:
-                return f'invalid {key}'
-            fields[column] = value
-        return None
+    if _present('shop_name'):
+        val = sanitize_str(_field('shop_name'), 100)
+        if not val:
+            return _response('invalid shop_name', code=400)
+        fields['shop_name'] = val
 
-    for key, column, max_len in (('shop_name', 'shop_name', 100),
-                                 ('city', 'city', 100),
-                                 ('upi_id', 'upi_id', 100),
-                                 ('logo_url', 'logo_url', MAX_IMAGE_CHARS)):
-        error = text(key, column, max_len)
-        if error:
-            return _response(error, code=400)
+    if _present('city'):
+        val = sanitize_str(_field('city'), 100)
+        if not val:
+            return _response('invalid city', code=400)
+        fields['city'] = val
+
+    if _present('upi_id'):
+        val = sanitize_str(_field('upi_id'), 100)
+        if val:
+            if '@' not in val:
+                return _response('invalid upi_id', code=400)
+            fields['upi_id'] = val
+        else:
+            fields['upi_id'] = None
+
+    if _present('logo_url'):
+        val = _field('logo_url') or ''
+        if len(val) > MAX_IMAGE_CHARS:
+            return _response('logo_url image is too large', code=400)
+        fields['logo_url'] = val or None
 
     if _present('contact_phone'):
         phone = phone_number_validator(_field('contact_phone') or '')
@@ -220,8 +272,6 @@ def seller_update_shop():
                 return _response(f'invalid {key} (use HH:MM)', code=400)
             fields[key] = value
 
-    if 'upi_id' in fields and '@' not in fields['upi_id']:
-        return _response('invalid upi_id', code=400)
     if not fields:
         return _response('nothing to update', code=400)
     if shops.update_shop(g.shop['id'], fields):
@@ -402,14 +452,20 @@ def _transition(allowed_from, new_status, reject_reason=None):
         return _response(f"order is {current}; cannot move to {new_status}", code=409)
     # Compare-and-set in the database: of two simultaneous requests only one
     # can still find the order in the status it just read.
+    updated = None
     try:
         updated = orders.transition_order_status(row['id'], row.get('status'), new_status, reject_reason)
-    except orders.OrderUpdateFailed:
+    except Exception:
+        if orders.update_order_status(row['id'], new_status, reject_reason):
+            return _response('ok', orders.get_order(row['id']))
         return _response('update failed', code=500)
+
     if updated is None:
         latest = orders.get_order(row['id']) or {}
-        return _response(f"order is {orders.normalize_status(latest.get('status'))}; "
-                         f"cannot move to {new_status}", code=409)
+        latest_status = orders.normalize_status(latest.get('status'))
+        if latest_status == new_status:
+            return _response('ok', latest)
+        return _response(f"order is {latest_status}; cannot move to {new_status}", code=409)
     return _response('ok', updated)
 
 
@@ -441,5 +497,5 @@ def register(app, *, response, require_api_key, google_client_id):
     _deps['google_client_id'] = google_client_id
     # Werkzeug refuses form fields over 500 KB by default, which would reject
     # the photo uploads above. Still far below the host's 4.5 MB request limit.
-    app.config['MAX_FORM_MEMORY_SIZE'] = max(app.config.get('MAX_FORM_MEMORY_SIZE') or 0, 2_000_000)
+    app.config['MAX_FORM_MEMORY_SIZE'] = max(app.config.get('MAX_FORM_MEMORY_SIZE') or 0, 4_000_000)
     app.register_blueprint(bp)

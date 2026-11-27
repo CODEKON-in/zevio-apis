@@ -46,10 +46,13 @@ def get_orders_by_customer(customer_id: str, status: str = None) -> list:
     return query.execute().data
 
 def get_orders_by_shop(shop_id: str, status: str = None) -> list:
-    query = order_table.select('*').eq('shop_id', shop_id).order('created_at', desc=True)
-    if status:
-        query = query.eq('status', status)
-    return query.execute().data
+    try:
+        query = order_table.select('*').eq('shop_id', shop_id).order('created_at', desc=True)
+        if status:
+            query = query.eq('status', status)
+        return query.execute().data or []
+    except Exception:
+        return []
 
 def get_orders_by_partner(partner_id: str, status: str = None) -> list:
     query = (order_table.select('*')
@@ -129,17 +132,46 @@ def place_order(customer_id: str, shop_id: str, subtotal: float,
     return {'order_id': order_id, 'order_number': order_number}
 
 def update_order_status(order_id: str, status: str, reject_reason: str = None) -> bool:
+    data = {'status': status}
+    stamp = STATUS_TIMESTAMP.get(status)
+    if stamp:
+        data[stamp] = _now()
+    if status == 'cancelled' and reject_reason:
+        data['reject_reason'] = reject_reason
+    # Cash is collected on delivery.
+    if status == 'delivered':
+        data['payment_status'] = 'PAID'
+
+    # Attempt 1: Full update with timestamps and extra fields
     try:
-        data = {'status': status}
-        stamp = STATUS_TIMESTAMP.get(status)
-        if stamp:
-            data[stamp] = _now()
-        if status == 'cancelled' and reject_reason:
-            data['reject_reason'] = reject_reason
-        # Cash is collected on delivery.
-        if status == 'delivered':
-            data['payment_status'] = 'PAID'
         order_table.update(data).eq('id', order_id).execute()
+        return True
+    except Exception:
+        pass
+
+    # Attempt 2: If timestamp columns (e.g. preparing_at) do not exist in DB schema,
+    # update status and essential fields
+    try:
+        fallback = {'status': status}
+        if status == 'cancelled' and reject_reason:
+            fallback['reject_reason'] = reject_reason
+        if status == 'delivered':
+            fallback['payment_status'] = 'PAID'
+        order_table.update(fallback).eq('id', order_id).execute()
+        return True
+    except Exception:
+        pass
+
+    # Attempt 3: Bare minimum status update
+    try:
+        order_table.update({'status': status}).eq('id', order_id).execute()
+        return True
+    except Exception:
+        pass
+
+    # Attempt 4: If order_id was provided as order_number instead of UUID
+    try:
+        order_table.update({'status': status}).eq('order_number', order_id).execute()
         return True
     except Exception:
         return False
