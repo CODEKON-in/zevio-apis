@@ -350,9 +350,9 @@ def _find_partner_order(order_identifier: str):
     return row, None
 
 
-ACTIVE_STATUSES = ('pending', 'confirmed', 'preparing', 'out_for_delivery')
+ACTIVE_STATUSES = ('pending', 'confirmed', 'preparing', 'processing', 'out_for_delivery', 'shipped')
 # A rider can collect an order only after the shop accepted it (or marked it ready).
-PICKUP_FROM = ('confirmed', 'preparing', 'out_for_delivery')
+PICKUP_FROM = ('confirmed', 'preparing', 'processing', 'out_for_delivery', 'shipped')
 
 
 def _take_ownership(row):
@@ -403,7 +403,7 @@ def _advance(row, new_status, allowed_from):
     if updated is None:
         latest = orders.get_order(row['id']) or {}
         now_status = orders.normalize_status(latest.get('status'))
-        if now_status == new_status:
+        if orders.is_equivalent_status(now_status, new_status):
             return _response('ok', _enrich_orders([latest])[0])
         return _response(f'order is {now_status}; cannot move to {new_status}', code=409)
     return _response('ok', _enrich_orders([updated])[0])

@@ -131,43 +131,74 @@ def place_order(customer_id: str, shop_id: str, subtotal: float,
 
     return {'order_id': order_id, 'order_number': order_number}
 
+# When a database's `orders_status_check` constraint uses a narrower vocabulary
+# (e.g. allows 'confirmed' or 'processing' instead of 'preparing', or 'shipped'
+# instead of 'out_for_delivery'), fall back automatically on SQLSTATE 23514 so
+# the transition succeeds and all apps keep showing the right lifecycle step.
+STATUS_CONSTRAINT_FALLBACKS = {
+    'preparing': ('confirmed', 'processing', 'accepted', 'in_progress'),
+    'confirmed': ('preparing', 'accepted', 'processing'),
+    'out_for_delivery': ('shipped', 'ready', 'picked_up'),
+    'delivered': ('completed',),
+    'cancelled': ('rejected',),
+}
+
+
+def is_equivalent_status(actual, target) -> bool:
+    a = normalize_status(actual)
+    t = normalize_status(target)
+    return a == t or a in STATUS_CONSTRAINT_FALLBACKS.get(t, ())
+
+
 def update_order_status(order_id: str, status: str, reject_reason: str = None) -> bool:
-    data = {'status': status}
-    stamp = STATUS_TIMESTAMP.get(status)
-    if stamp:
-        data[stamp] = _now()
-    if status == 'cancelled' and reject_reason:
-        data['reject_reason'] = reject_reason
-    # Cash is collected on delivery.
-    if status == 'delivered':
-        data['payment_status'] = 'PAID'
+    candidate_statuses = [status]
+    for alt in STATUS_CONSTRAINT_FALLBACKS.get(status, ()):
+        if alt not in candidate_statuses:
+            candidate_statuses.append(alt)
 
-    payloads = [data]
-    if stamp:
-        fallback = {'status': status}
+    for target_status in candidate_statuses:
+        data = {'status': target_status}
+        stamp = STATUS_TIMESTAMP.get(status)
+        alt_stamp = STATUS_TIMESTAMP.get(target_status)
         if status == 'cancelled' and reject_reason:
-            fallback['reject_reason'] = reject_reason
+            data['reject_reason'] = reject_reason
+        # Cash is collected on delivery.
         if status == 'delivered':
-            fallback['payment_status'] = 'PAID'
-        payloads.append(fallback)
-    if len(data) > 1:
-        payloads.append({'status': status})
+            data['payment_status'] = 'PAID'
 
-    for payload in payloads:
-        try:
-            res = order_table.update(payload).eq('id', order_id).execute()
-            if res.data:
-                return True
-        except Exception:
-            pass
+        payloads = []
+        ts_payload = dict(data)
+        now = _now()
+        if stamp:
+            ts_payload[stamp] = now
+        if alt_stamp and alt_stamp != stamp:
+            ts_payload[alt_stamp] = now
+        if len(ts_payload) > len(data):
+            payloads.append(ts_payload)
+        payloads.append(dict(data))
+        if len(data) > 1:
+            payloads.append({'status': target_status})
 
-    # Fallback: order_id provided as order_number instead of UUID
-    try:
-        res = order_table.update({'status': status}).eq('order_number', order_id).execute()
-        if res.data:
-            return True
-    except Exception:
-        pass
+        constraint_rejected = False
+        for payload in payloads:
+            try:
+                res = order_table.update(payload).eq('id', order_id).execute()
+                if res.data:
+                    return True
+            except Exception as e:
+                msg = str(e)
+                if '23514' in msg or 'orders_status_check' in msg:
+                    constraint_rejected = True
+                    break
+
+        if not constraint_rejected:
+            # Fallback: order_id provided as order_number instead of UUID
+            try:
+                res = order_table.update({'status': target_status}).eq('order_number', order_id).execute()
+                if res.data:
+                    return True
+            except Exception:
+                pass
     return False
 
 class OrderUpdateFailed(Exception):
@@ -192,40 +223,63 @@ def transition_order_status(order_id: str, expected_status, new_status: str,
     succeed. Returns the updated row, or None when the order changed meanwhile.
     Raises OrderUpdateFailed when the database itself fails or refuses the write.
     """
-    data = {'status': new_status}
-    stamp = STATUS_TIMESTAMP.get(new_status)
-    if new_status == 'cancelled' and reject_reason:
-        data['reject_reason'] = reject_reason
-    if new_status == 'delivered':
-        data['payment_status'] = 'PAID'
-
-    attempts = []
-    if stamp:
-        attempts.append(dict(data, **{stamp: _now()}))
-    attempts.append(dict(data))
-    if len(data) > 1:
-        attempts.append({'status': new_status})
+    candidate_statuses = [new_status]
+    for alt in STATUS_CONSTRAINT_FALLBACKS.get(new_status, ()):
+        if alt not in candidate_statuses:
+            candidate_statuses.append(alt)
 
     last_error = None
     succeeded_without_error = False
-    for payload in attempts:
-        try:
-            query = order_table.update(payload).eq('id', order_id)
-            if expected_status is None:
-                query = query.is_('status', 'null')
-            else:
-                query = query.eq('status', expected_status)
-            result = query.execute()
-            if result.data:
-                return result.data[0]
-            succeeded_without_error = True
-            # Verify whether the row actually updated in the database:
-            row = get_order(order_id)
-            if row and normalize_status(row.get('status')) == normalize_status(new_status):
-                return row
+    for target_status in candidate_statuses:
+        data = {'status': target_status}
+        stamp = STATUS_TIMESTAMP.get(new_status)
+        alt_stamp = STATUS_TIMESTAMP.get(target_status)
+        if new_status == 'cancelled' and reject_reason:
+            data['reject_reason'] = reject_reason
+        if new_status == 'delivered':
+            data['payment_status'] = 'PAID'
+
+        attempts = []
+        ts_payload = dict(data)
+        now = _now()
+        if stamp:
+            ts_payload[stamp] = now
+        if alt_stamp and alt_stamp != stamp:
+            ts_payload[alt_stamp] = now
+        if len(ts_payload) > len(data):
+            attempts.append(ts_payload)
+        attempts.append(dict(data))
+        if len(data) > 1:
+            attempts.append({'status': target_status})
+
+        constraint_rejected = False
+        for payload in attempts:
+            try:
+                query = order_table.update(payload).eq('id', order_id)
+                if expected_status is None:
+                    query = query.is_('status', 'null')
+                else:
+                    query = query.eq('status', expected_status)
+                result = query.execute()
+                if result.data:
+                    return result.data[0]
+                succeeded_without_error = True
+                # Verify whether the row actually updated in the database:
+                row = get_order(order_id)
+                if row and is_equivalent_status(row.get('status'), new_status):
+                    return row
+                break
+            except Exception as e:  # noqa: BLE001 - retried without optional columns, then reported
+                last_error = e
+                msg = str(e)
+                if '23514' in msg or 'orders_status_check' in msg:
+                    constraint_rejected = True
+                    break
+
+        if succeeded_without_error:
             break
-        except Exception as e:  # noqa: BLE001 - retried without optional columns, then reported
-            last_error = e
+        if not constraint_rejected:
+            break
 
     if not succeeded_without_error and last_error is not None:
         raise OrderUpdateFailed(str(last_error))

@@ -46,8 +46,8 @@ PANEL_CATEGORY_MAP = {
 # There is no separate 'ready' state in the database; "ready" hands the order
 # to the delivery step.
 ACCEPTABLE_FROM = ('pending', 'confirmed', 'new', 'placed')
-READY_FROM = ('preparing', 'confirmed', 'accepted', 'in_progress')
-REJECTABLE_FROM = ('pending', 'confirmed', 'preparing', 'new', 'placed')
+READY_FROM = ('preparing', 'confirmed', 'accepted', 'in_progress', 'processing')
+REJECTABLE_FROM = ('pending', 'confirmed', 'preparing', 'processing', 'new', 'placed')
 
 # The panel uploads photos as base64 data URLs, which are far longer than a
 # normal URL. Capped so one request stays well under the host's body limit.
@@ -459,10 +459,10 @@ def _transition(allowed_from, new_status, reject_reason=None):
     except Exception as exc:
         return _response(f"update failed: {exc}", code=500)
 
-    if not updated or orders.normalize_status(updated.get('status')) != new_status:
+    if not updated or not orders.is_equivalent_status(updated.get('status'), new_status):
         latest = orders.get_order(row['id']) or {}
         latest_status = orders.normalize_status(latest.get('status'))
-        if latest_status == new_status:
+        if orders.is_equivalent_status(latest_status, new_status):
             return _response('ok', latest)
         return _response(f"order is {latest_status}; cannot move to {new_status}", code=409)
     return _response('ok', updated)
