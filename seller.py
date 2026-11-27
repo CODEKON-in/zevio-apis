@@ -456,11 +456,14 @@ def _transition(allowed_from, new_status, reject_reason=None):
     try:
         updated = orders.transition_order_status(row['id'], row.get('status'), new_status, reject_reason)
     except Exception:
-        if orders.update_order_status(row['id'], new_status, reject_reason):
-            return _response('ok', orders.get_order(row['id']))
-        return _response('update failed', code=500)
+        pass
 
-    if updated is None:
+    if not updated:
+        # Fallback to direct update if compare-and-set didn't return an order
+        if orders.update_order_status(row['id'], new_status, reject_reason):
+            updated = orders.get_order(row['id'])
+
+    if not updated:
         latest = orders.get_order(row['id']) or {}
         latest_status = orders.normalize_status(latest.get('status'))
         if latest_status == new_status:

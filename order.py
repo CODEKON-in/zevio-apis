@@ -205,10 +205,11 @@ def transition_order_status(order_id: str, expected_status, new_status: str,
     if new_status == 'delivered':
         data['payment_status'] = 'PAID'
 
-    attempts = [dict(data, **({stamp: _now()} if stamp else {}))]
+    attempts = []
     if stamp:
-        # A database without the timeline columns must still accept the order.
-        attempts.append(data)
+        attempts.append(dict(data, **{stamp: _now()}))
+    attempts.append(dict(data))
+    attempts.append({'status': new_status})
 
     last_error = None
     for payload in attempts:
@@ -219,10 +220,27 @@ def transition_order_status(order_id: str, expected_status, new_status: str,
             else:
                 query = query.eq('status', expected_status)
             result = query.execute()
-            return result.data[0] if result.data else None
-        except Exception as e:  # noqa: BLE001 - retried once, then reported
+            if result.data:
+                return result.data[0]
+            # In supabase-py, update() without select() returns empty data even when successful.
+            # Verify if the update took effect in the database:
+            row = get_order(order_id)
+            if row and normalize_status(row.get('status')) == normalize_status(new_status):
+                return row
+        except Exception as e:  # noqa: BLE001 - retried, then reported
             last_error = e
-    raise OrderUpdateFailed(str(last_error))
+
+    # Fallback: if expected_status didn't match (e.g. status casing, alias, or null),
+    # use update_order_status which handles schema fallbacks and order numbers
+    try:
+        if update_order_status(order_id, new_status, reject_reason):
+            return get_order(order_id)
+    except Exception as e:
+        last_error = e
+
+    if last_error:
+        raise OrderUpdateFailed(str(last_error))
+    return None
 
 
 def claim_order(order_id: str, partner_id: str):
@@ -232,7 +250,12 @@ def claim_order(order_id: str, partner_id: str):
     try:
         result = (order_table.update({'delivery_partner_id': partner_id})
                   .eq('id', order_id).is_('delivery_partner_id', 'null').execute())
-        return result.data[0] if result.data else None
+        if result.data:
+            return result.data[0]
+        row = get_order(order_id)
+        if row and str(row.get('delivery_partner_id')) == str(partner_id):
+            return row
+        return None
     except Exception as e:  # noqa: BLE001
         raise OrderUpdateFailed(str(e))
 
